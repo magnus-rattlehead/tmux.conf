@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Scan local ebuilds and briefly announce newly available versions in tmux."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+
+REPOSITORY = Path('/var/db/repos/local')
+COOLDOWN = 300
+TOAST_SECONDS = 10
+
+
+def is_gentoo():
+    return sys.platform.startswith('linux') and Path(
+        '/etc/gentoo-release').is_file()
+
+
+def atomic_write(path, text):
+    temporary = path.with_name(path.name + '.tmp')
+    temporary.write_text(text)
+    temporary.replace(path)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def local_packages(repository=REPOSITORY):
+    from portage.versions import catpkgsplit, vercmp
+
+    packages = {}
+    for path in sorted(repository.glob('*/*/*.ebuild')):
+        parts = catpkgsplit(f'{path.parent.parent.name}/{path.stem}')
+        if not parts or '9999' in parts[2]:
+            continue
+        category, name, version, revision = parts
+        if name != path.parent.name:
+            continue
+        cp = f'{category}/{name}'
+        version = version + (f'-{revision}' if revision != 'r0' else '')
+        if cp not in packages or vercmp(version, packages[cp]['version']) > 0:
+            packages[cp] = {'version': version, 'path': str(path)}
+    return packages
+
+
+def parse_results(raw, scanned, current):
+    from portage.versions import vercmp, ververify
+
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError('euscan output must be a JSON object')
+    findings = {}
+    for cp, package in scanned.items():
+        entry = data.get(package['path'])
+        if not isinstance(entry, dict) or not isinstance(
+                entry.get('result'), list):
+            raise ValueError(f'Missing or invalid scan result for {cp}')
+        for result in entry['result']:
+            if not isinstance(result, dict):
+                raise ValueError(f'Invalid result for {cp}')
+            version, urls = result.get('version'), result.get('urls')
+            if not isinstance(version, str) or not ververify(version,
+                                                             silent=1):
+                raise ValueError(f'Invalid upstream version for {cp}')
+            if not isinstance(urls, list) or not all(
+                    isinstance(url, str) for url in urls):
+                raise ValueError(f'Invalid upstream URLs for {cp}')
+            if cp not in current or vercmp(version,
+                                           current[cp]['version']) <= 0:
+                continue
+            previous = findings.get(cp)
+            if previous is None or vercmp(version, previous['version']) > 0:
+                findings[cp] = {'version': version, 'urls': sorted(set(urls))}
+            elif vercmp(version, previous['version']) == 0:
+                previous['urls'] = sorted(set(previous['urls'] + urls))
+    return findings
+
+
+def pending_updates(findings, notified, current):
+    from portage.versions import vercmp
+
+    return {
+        cp: result
+        for cp, result in sorted(findings.items()) if cp in current
+        and vercmp(result['version'], current[cp]['version']) > 0 and (
+            cp not in notified or vercmp(result['version'], notified[cp]) > 0)
+    }
+
+
+def summary(findings):
+    cp, result = next(iter(sorted(findings.items())))
+    short = f'Ebuild updates: {len(findings)}'
+    full = f"Ebuild updates: {cp.split('/')[1]} {result['version']}"
+    if len(findings) > 1:
+        full += f' +{len(findings) - 1}'
+    return (full if len(full) <= 38 else short), short
+
+
+class Tmux:
+
+    def __init__(self, socket=None):
+        self.command = ['tmux'] + (['-S', socket] if socket else [])
+
+    def run(self, *args):
+        return subprocess.run(self.command + list(args),
+                              check=True,
+                              text=True,
+                              capture_output=True,
+                              timeout=10).stdout.strip()
+
+    def clients(self):
+        return self.run('list-clients', '-F', '#{client_name}').splitlines()
+
+    def refresh(self, clients):
+        for client in clients:
+            try:
+                self.run('refresh-client', '-S', '-t', client)
+            except subprocess.SubprocessError:
+                pass  # A client may detach between discovery and refresh.
+
+    def clear(self, token):
+        # Test and clear in one server command queue, avoiding timer races.
+        self.run(
+            'if-shell', '-F', f'#{{==:#{{@euscan-toast-token}},{token}}}',
+            'set-option -gu @euscan-toast ; '
+            'set-option -gu @euscan-toast-short ; '
+            'set-option -gu @euscan-toast-token ; '
+            'set-option -gu @euscan-toast-until')
+        self.refresh(self.clients())
+
+    def notify(self, findings):
+        clients = self.clients()
+        if not clients or self.run('show-options', '-gqv',
+                                   '@euscan-toast-enabled') != 'on':
+            return False
+        socket = self.run('display-message', '-p', '#{socket_path}')
+        token = uuid.uuid4().hex
+        full, short = summary(findings)
+        cleanup = shlex.join([
+            sys.executable,
+            str(Path(__file__).resolve()), '--socket', socket, '--clear-toast',
+            token
+        ])
+        # The timer is owned by tmux, so expiry survives the startup process exiting.
+        self.run('set-option', '-g', '@euscan-toast-token', token, ';',
+                 'set-option', '-g', '@euscan-toast-until',
+                 str(int(time.time()) + TOAST_SECONDS), ';', 'run-shell', '-b',
+                 '-d', str(TOAST_SECONDS), cleanup, ';', 'set-option', '-g',
+                 '@euscan-toast-short', short, ';', 'set-option', '-g',
+                 '@euscan-toast', full)
+        self.refresh(clients)
+        return True
+
+
+def scan(cache, current):
+    if not current:
+        return {}
+    result = subprocess.run([
+        'euscan', '--quiet', '--nocolor', '--format=json',
+        *(package['path'] for package in current.values())
+    ],
+                            text=True,
+                            capture_output=True,
+                            timeout=240)
+    atomic_write(cache / 'diagnostics.log', result.stderr)
+    if result.returncode:
+        raise ValueError(
+            f'euscan exited with status {result.returncode}\n{result.stdout}')
+    # A local ebuild can be added or removed while network requests are running.
+    return parse_results(result.stdout, current, local_packages())
+
+
+def run(cache, force=False, tmux=None):
+    from portage.versions import ververify
+
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / 'startup.lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        try:
+            try:
+                last = int((cache / 'last-start').read_text())
+            except (FileNotFoundError, ValueError):
+                last = 0
+            now = int(time.time())
+            current = local_packages()
+            if force or not 0 <= now - last < COOLDOWN:
+                atomic_write(cache / 'last-start', f'{now}\n')
+                findings = scan(cache, current)
+                atomic_write(cache / 'latest.json',
+                             json.dumps(findings, sort_keys=True) + '\n')
+                lines = [
+                    f"{cp}-{item['version']}: {' '.join(item['urls'])}"
+                    for cp, item in sorted(findings.items())
+                ]
+                atomic_write(cache / 'latest.log',
+                             '\n'.join(lines) + ('\n' if lines else ''))
+            else:
+                # Retry an undelivered notification even inside the scan cooldown.
+                findings = read_json(cache / 'latest.json', {})
+            notified = read_json(cache / 'notified.json', {})
+            if not isinstance(notified, dict) or not all(
+                    isinstance(version, str) and ververify(version, silent=1)
+                    for version in notified.values()):
+                raise ValueError('Invalid notification history')
+            pending = pending_updates(findings, notified, local_packages())
+            if pending:
+                try:
+                    delivered = (tmux or Tmux()).notify(pending)
+                except (OSError, subprocess.SubprocessError) as error:
+                    with (cache / 'diagnostics.log').open('a') as log:
+                        log.write(f'tmux notification deferred: {error}\n')
+                    delivered = False
+                if delivered:
+                    notified.update({
+                        cp: item['version']
+                        for cp, item in pending.items()
+                    })
+                    atomic_write(cache / 'notified.json',
+                                 json.dumps(notified, sort_keys=True) + '\n')
+            return 0
+        except (OSError, ValueError, TypeError, KeyError,
+                subprocess.SubprocessError) as error:
+            with (cache / 'diagnostics.log').open('a') as log:
+                log.write(f'{error}\n')
+            return 1
+
+
+def main():
+    # Exit before importing Portage, touching caches, or launching commands.
+    if not is_gentoo():
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--show',
+                        action='store_true',
+                        help='print cached findings and exit')
+    parser.add_argument('--force',
+                        action='store_true',
+                        help='scan without waiting for the cooldown')
+    parser.add_argument('--clear-toast', help=argparse.SUPPRESS)
+    parser.add_argument('--socket', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    cache = Path(os.environ.get('XDG_CACHE_HOME')
+                 or Path.home() / '.cache') / 'euscan'
+    if args.show:
+        try:
+            print((cache / 'latest.log').read_text(), end='')
+        except FileNotFoundError:
+            print('No cached ebuild updates.')
+        return 0
+    if args.clear_toast:
+        try:
+            Tmux(args.socket).clear(args.clear_toast)
+        except (OSError, subprocess.SubprocessError):
+            return 1
+        return 0
+    return run(cache, force=args.force, tmux=Tmux(args.socket))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
